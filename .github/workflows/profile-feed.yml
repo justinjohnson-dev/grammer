@@ -1,0 +1,138 @@
+# Publishes aggregate stats about the repo it runs in to the public profile
+# README (justinjohnson-dev/justinjohnson-dev). Only counts, line totals and
+# language byte totals leave the repo: no code, file names, commit messages
+# or branch names.
+#
+# Every version of the feed file stays in that repo's public history, so how
+# often a repo publishes is itself information: the difference between two
+# versions is what happened in between, dated by their commits.
+#   SERIES "true"   The repo's dates and weekly line totals are public
+#                   anyway. It publishes on every push and once a day.
+#   SERIES "false"  Nothing may date or chart the work. It publishes once a
+#                   month and never on a push, and every number is rounded
+#                   down (commits to 50, PRs to 10, bytes per language to
+#                   10,000, lines per year to 1,000). rollout.sh leaves the
+#                   push trigger out of that repo's copy, and Publish refuses
+#                   one anyway.
+#
+# Needs one secret, PROFILE_FEED_TOKEN: a fine-grained token that can write
+# Contents on justinjohnson-dev/justinjohnson-dev and nothing else.
+name: profile-feed
+
+on:
+  schedule:
+    - cron: "47 20 1 * *" # monthly, and never on a push: see the note above
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: profile-feed
+  cancel-in-progress: false
+
+env:
+  KEY: p1 # feed file in the profile repo: data/feeds/<KEY>.json
+  TICKER: P1
+  SERIES: "false" # "false" withholds dates and the weekly series: monthly, rounded totals only
+  ROUND: "true" # "true" rounds counts down (commits to 50, PRs to 10); always on when SERIES is "false"
+
+jobs:
+  feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          path: src
+          persist-credentials: false
+
+      - name: Compute aggregates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd src
+          commits=$(git rev-list --count HEAD)
+          prs=$(gh api graphql \
+            -f query='query($o:String!,$n:String!){repository(owner:$o,name:$n){pullRequests(states:MERGED){totalCount}}}' \
+            -f o="${GITHUB_REPOSITORY%/*}" -f n="${GITHUB_REPOSITORY#*/}" \
+            --jq .data.repository.pullRequests.totalCount)
+          gh api "repos/$GITHUB_REPOSITORY/languages" > ../languages.json
+          rounded=false
+          # A repo that withholds its series always rounds: exact totals,
+          # one version after another, would be the series.
+          if [ "$ROUND" = "true" ] || [ "$SERIES" != "true" ]; then
+            rounded=true
+            commits=$(( commits / 50 * 50 ))
+            prs=$(( prs / 10 * 10 ))
+          fi
+          if [ "$SERIES" != "true" ]; then
+            # Bytes per language down to 10,000; a language under that is left out.
+            jq -c 'map_values(. / 10000 | floor * 10000) | with_entries(select(.value > 0))' \
+              ../languages.json > ../languages.tmp
+            mv ../languages.tmp ../languages.json
+          fi
+          jq -c -n --arg t "$TICKER" --argjson c "$commits" --argjson p "$prs" --argjson r "$rounded" \
+            --slurpfile l ../languages.json \
+            '{ticker: $t, commits: $c, prs_merged: $p, rounded: $r, languages: $l[0]}' > ../feed.json
+          # Weekly [sunday_utc, lines_added, lines_deleted], lockfiles excluded.
+          git log --no-merges --numstat --format='@%ct' HEAD | awk '
+            /^@/ { t = substr($0, 2) + 0; w = int((t - 259200) / 604800) * 604800 + 259200; next }
+            NF >= 3 && $1 != "-" {
+              if ($NF ~ /(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|uv\.lock|Gemfile\.lock|composer\.lock)$/) next
+              a[w] += $1; d[w] += $2; s[w] = 1
+            }
+            END { for (w in s) print w, a[w], d[w] }' | sort -n \
+            | jq -c -R -s 'split("\n") | map(select(length > 0) | split(" ") | map(tonumber))' > ../weeks.json
+          if [ "$SERIES" = "true" ]; then
+            root=$(git rev-list --max-parents=0 HEAD | tail -n 1)
+            created=$(git show -s --format=%cs "$root")
+            pushed=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ HEAD)
+            jq -c --arg cr "$created" --arg pu "$pushed" --slurpfile w ../weeks.json \
+              '. + {created: $cr, pushed: $pu, weeks: $w[0]}' ../feed.json > ../feed.tmp
+            mv ../feed.tmp ../feed.json
+          else
+            # The weekly series stays here. What leaves is {year: [added, deleted]},
+            # each down to 1,000, a week counting toward the year its Sunday
+            # falls in. A year under 1,000 both ways is left out.
+            jq -c '
+              map({y: (.[0] | gmtime | .[0] | tostring), a: .[1], d: .[2]})
+              | group_by(.y)
+              | map({key: .[0].y, value: [(map(.a) | add), (map(.d) | add)] | map(. / 1000 | floor * 1000)})
+              | map(select(.value != [0, 0]))
+              | from_entries' ../weeks.json > ../years.json
+            jq -c --slurpfile y ../years.json '. + {lines_by_year: $y[0]}' ../feed.json > ../feed.tmp
+            mv ../feed.tmp ../feed.json
+          fi
+          jq '{ticker, commits, prs_merged, languages: (.languages | length), weeks: ((.weeks // []) | length), years: ((.lines_by_year // {}) | length)}' ../feed.json
+
+      # A repo that withholds its series never publishes on a push: the commit
+      # this makes in the public repo would date the push.
+      - name: Check out the profile repo
+        if: env.SERIES == 'true' || github.event_name != 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: justinjohnson-dev/justinjohnson-dev
+          token: ${{ secrets.PROFILE_FEED_TOKEN }}
+          path: profile
+
+      - name: Publish
+        if: env.SERIES == 'true' || github.event_name != 'push'
+        run: |
+          set -euo pipefail
+          mkdir -p profile/data/feeds
+          cp feed.json "profile/data/feeds/$KEY.json"
+          cd profile
+          git add data/feeds
+          if git diff --cached --quiet; then echo "feed unchanged"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "feed: \$$TICKER"
+          for i in 1 2 3 4 5; do
+            if git pull -q --rebase && git push -q; then exit 0; fi
+            sleep $(( i * 5 ))
+          done
+          exit 1
